@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
         "tests/simple_test.zig",
         "tests/builder_test.zig",
         "tests/declarative_test.zig",
+        "tests/schema_test.zig",
         "tests/commands_test.zig",
     };
 

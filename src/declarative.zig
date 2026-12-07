@@ -182,6 +182,16 @@ fn coerceValue(comptime T: type, raw: []const u8) Error!T {
 /// rest-collector slice with `allocator`. On failure, `diagnostics` receives
 /// the offending field/token when available. See `Error` for runtime failures.
 pub fn parseStruct(comptime T: type, allocator: std.mem.Allocator, args: []const [:0]const u8, diagnostics: ?*Diagnostics) Error!T {
+    return parseStructGeneric(T, [:0]const u8, allocator, args, diagnostics);
+}
+
+/// Same as `parseStruct`, but accepts plain `[]const []const u8` without
+/// requiring sentinel-terminated slices.
+pub fn parseStructSlice(comptime T: type, allocator: std.mem.Allocator, args: []const []const u8, diagnostics: ?*Diagnostics) Error!T {
+    return parseStructGeneric(T, []const u8, allocator, args, diagnostics);
+}
+
+fn parseStructGeneric(comptime T: type, comptime ArgSlice: type, allocator: std.mem.Allocator, args: []const ArgSlice, diagnostics: ?*Diagnostics) Error!T {
     comptime validateStruct(T);
     const info = @typeInfo(T).@"struct";
 
@@ -208,14 +218,17 @@ pub fn parseStruct(comptime T: type, allocator: std.mem.Allocator, args: []const
     var next_positional: usize = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const tok = args[i];
+        const tok: []const u8 = args[i];
 
         if (!positional_only and std.mem.eql(u8, tok, "--")) {
             positional_only = true;
             continue;
         }
         if (positional_only or tok.len < 2 or tok[0] != '-') {
-            if (next_positional >= positional_field_indices.len) return Error.TooManyPositionals;
+            if (next_positional >= positional_field_indices.len) {
+                if (diagnostics) |d| d.* = .{ .raw = tok };
+                return Error.TooManyPositionals;
+            }
             const field_idx = positional_field_indices[next_positional];
             inline for (info.field_names, info.field_types, 0..) |field_name, field_type, idx| {
                 if (comptime field_type.zargs_field_kind == .positional) {
@@ -300,7 +313,7 @@ pub fn parseStruct(comptime T: type, allocator: std.mem.Allocator, args: []const
             continue;
         }
 
-        try applyShortBundle(T, tok, &i, args, &result, &given, diagnostics);
+        try applyShortBundle(T, ArgSlice, tok, &i, args, &result, &given, diagnostics);
     }
 
     // Unconditional even when empty: `toOwnedSlice` always leaves `rest_list`
@@ -335,9 +348,10 @@ pub fn parseStruct(comptime T: type, allocator: std.mem.Allocator, args: []const
 
 fn applyShortBundle(
     comptime T: type,
+    comptime ArgSlice: type,
     tok: []const u8,
     i: *usize,
-    args: []const [:0]const u8,
+    args: []const ArgSlice,
     result: *T,
     given: []bool,
     diagnostics: ?*Diagnostics,
@@ -347,8 +361,6 @@ fn applyShortBundle(
 
     // Validate the whole bundle before applying any of it (same contract
     // as `Builder`): every char up to a value-taking flag must resolve.
-    comptime var value_flag_short: ?u8 = null;
-    _ = &value_flag_short;
     var stop_index: ?usize = null;
     var idx: usize = 0;
     while (idx < rest.len) : (idx += 1) {
@@ -401,7 +413,7 @@ fn applyShortBundle(
             if (comptime FT.zargs_field_kind == .flag and FT.Inner != bool) {
                 if (FT.zargs_opts.short) |s| {
                     if (s == c) {
-                        const value = if (attached.len > 0) attached else blk: {
+                        const value: []const u8 = if (attached.len > 0) attached else blk: {
                             if (i.* + 1 >= args.len) {
                                 if (diagnostics) |d| d.* = .{ .field = field_name, .short = c };
                                 return Error.MissingValue;

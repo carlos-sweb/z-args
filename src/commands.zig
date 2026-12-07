@@ -1,90 +1,152 @@
 //! `Commands` tier: a subcommand tree. Unlike `Simple`/`Builder`/
-//! `Declarative`, this is explicitly *not* a parsing-complexity rung --
-//! it's an orthogonal axis that composes over either of them as a leaf.
+//! `Declarative`/`Schema`, this is explicitly *not* a parsing-complexity rung
+//! -- it's an orthogonal axis that composes over any of them as a leaf.
 //!
-//! Ground-truthed against two real references:
-//! - Crystal's `admiral.cr` (`src/admiral/command/sub_command.cr`,
-//!   source read directly): `register_sub_command` maps a name (+
-//!   optional `short:` alias) to another full command class; the default
-//!   `run` used when nothing matches does exactly
-//!   `raise Error.new "Invalid subcommand: #{@argv[0]?}"` -- the match
-//!   target is `@argv[0]`, checked directly, no scanning past leading
-//!   flags to find a subcommand-shaped token.
-//! - Go's `cobra` (`command.go`'s `Find`/`stripFlags`/`argsMinusFirstX`,
-//!   source read directly): a materially heavier model -- it scans past
-//!   flag tokens (using each node's own registered flags to know how
-//!   many tokens to skip) to find the first bare token, then merges
-//!   "persistent" flags down the tree.
-//!
-//! **Deliberate scope decision**: this tier follows `admiral.cr`'s
-//! simpler model (`args[0]` is the subcommand candidate, full stop) over
-//! `cobra`'s flag-skipping search + persistent-flag inheritance. The
-//! latter is real, but requires every branch node to carry its own
-//! registered flag set purely to know how to parse past it -- more
-//! machinery than this "thin orthogonal layer" rung, or this project's
-//! own start-simple ethos, calls for yet.
-//!
-//! **No unified generic tree over `Declarative` leaves.** `Declarative`
-//! is one distinct comptime `type` per CLI struct; a tree spanning
-//! heterogeneous `Declarative` leaf types would need an enum-tagged-union
-//! dispatch mechanism neither reference actually needed either (`cobra`
-//! doesn't unify its flags into one generic type across the tree -- each
-//! `*Command` just owns its own `*pflag.FlagSet`). Instead, a `Command`'s
-//! leaf is a plain callback (`Action`), free to call `Builder.Parser.parse`
-//! or `Declarative.parseStruct` internally -- real composition over either
-//! tier without inventing machinery beyond what's ground-truthed.
-//!
-//! The tree itself is a **statically-declared, comptime-known literal**
-//! (see the examples in `README.md`) -- no runtime registration step and
-//! no `deinit` for the tree, unlike `admiral.cr`'s per-class inheritance
-//! or `cobra`'s `AddCommand` calls (only whatever a leaf `Action`
-//! allocates internally needs freeing, exactly like `Builder`/
-//! `Declarative` already work).
+//! Supports both static Zig command dispatch (`dispatch`, `dispatchWithCtx`)
+//! and pure zero-allocation resolution (`resolve`, `resolveSlice`,
+//! `resolveSliceWithPath`) so dynamic hosts (such as JS runtimes) can attach
+//! arbitrary user callbacks and schemas to every command node.
 const std = @import("std");
 
 /// Leaf callback receiving remaining arguments and the dispatch allocator.
 /// Its errors propagate unchanged from `dispatch`.
 pub const Action = *const fn (allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!void;
 
+/// Context-bearing callback for `dispatchWithCtx` / `dispatchSliceWithCtx`,
+/// avoiding global mutable state in callers.
+pub const CtxAction = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, args: []const []const u8) anyerror!void;
+
 /// A command node borrowing its name, help, and child nodes.
 pub const Command = struct {
     name: []const u8,
-    /// A single alternate name for this subcommand, ground-truthed from
-    /// `admiral.cr`'s `register_sub_command ..., short: ...`.
+    /// A single alternate name for this subcommand.
     alias: ?[]const u8 = null,
     help: []const u8 = "",
     /// Nested subcommands. A node with children and no `action` is a pure
-    /// branch (e.g. `myapp remote` needing `myapp remote add`/`remove`);
-    /// a node with an `action` and no children is a leaf; a node with
-    /// both (an action that also has its own subcommands, e.g. `myapp
-    /// remote` printing a default summary if called bare) is allowed too.
+    /// branch; a node with an `action` and no children is a leaf; a node with
+    /// both is allowed too.
     children: []const Command = &.{},
     action: ?Action = null,
+    /// Optional opaque index/tag for dynamic host bindings (e.g. JS callback lookup).
+    user_data: usize = 0,
 };
 
 /// Dispatch reached a node with no applicable child and no action.
 pub const Error = error{MissingSubcommand};
 
-/// Walks `args[0]` against `root.children`'s names/aliases, recursing
-/// with that one token removed. Stops recursing -- and invokes the
-/// current node's `action` with whatever `args` remain -- the moment
-/// `args` is empty, `args[0]` looks like a flag (`-`-prefixed, this
-/// tier's own addition so a bare `--help`/`-v` at any level never gets
-/// compared against child names), or no child matches.
-/// `error.MissingSubcommand` if that node has no `action` of its own
-/// either.
-pub fn dispatch(root: Command, allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!void {
-    if (args.len > 0 and args[0].len > 0 and args[0][0] != '-') {
-        for (root.children) |child| {
-            const name_matches = std.mem.eql(u8, child.name, args[0]);
-            const alias_matches = if (child.alias) |a| std.mem.eql(u8, a, args[0]) else false;
+/// Result of pure command resolution (`resolve` / `resolveSlice`), zero-allocation.
+pub fn Resolved(comptime ArgSlice: type) type {
+    return struct {
+        command: *const Command,
+        remaining: []const ArgSlice,
+        depth: usize,
+    };
+}
+
+/// Result of `resolveSliceWithPath`: includes the matched canonical command path
+/// (excluding root) owned by the caller.
+pub fn ResolvedWithPath(comptime ArgSlice: type) type {
+    return struct {
+        command: *const Command,
+        remaining: []const ArgSlice,
+        /// Canonical command names traversed below `root`. Free with `allocator.free(path)`.
+        path: [][]const u8,
+    };
+}
+
+/// Pure, allocation-free command-tree resolution over `[]const [:0]const u8`.
+/// Walks `args[0]` against `root.children` (by `name` or `alias`) until `args`
+/// is empty, `args[0]` starts with `-`, or no child matches.
+pub fn resolve(root: *const Command, args: []const [:0]const u8) Resolved([:0]const u8) {
+    return resolveGeneric([:0]const u8, root, args);
+}
+
+/// Pure, allocation-free command-tree resolution over `[]const []const u8`.
+pub fn resolveSlice(root: *const Command, args: []const []const u8) Resolved([]const u8) {
+    return resolveGeneric([]const u8, root, args);
+}
+
+fn resolveGeneric(comptime ArgSlice: type, root: *const Command, args: []const ArgSlice) Resolved(ArgSlice) {
+    var cur = root;
+    var rest = args;
+    var depth: usize = 0;
+    while (rest.len > 0) {
+        const first: []const u8 = rest[0];
+        if (first.len == 0 or first[0] == '-') break;
+        var matched: ?*const Command = null;
+        for (cur.children) |*child| {
+            const name_matches = std.mem.eql(u8, child.name, first);
+            const alias_matches = if (child.alias) |a| std.mem.eql(u8, a, first) else false;
             if (name_matches or alias_matches) {
-                return dispatch(child, allocator, args[1..]);
+                matched = child;
+                break;
             }
         }
+        if (matched) |child| {
+            cur = child;
+            rest = rest[1..];
+            depth += 1;
+        } else {
+            break;
+        }
     }
-    if (root.action) |action| return action(allocator, args);
+    return .{ .command = cur, .remaining = rest, .depth = depth };
+}
+
+/// Resolves `args` against `root` and collects the canonical traversed subcommand
+/// names into an owned `path` slice (excluding `root.name`). Free `res.path` with `allocator`.
+pub fn resolveSliceWithPath(root: *const Command, allocator: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error!ResolvedWithPath([]const u8) {
+    var path: std.ArrayList([]const u8) = .empty;
+    errdefer path.deinit(allocator);
+
+    var cur = root;
+    var rest = args;
+    while (rest.len > 0) {
+        const first = rest[0];
+        if (first.len == 0 or first[0] == '-') break;
+        var matched: ?*const Command = null;
+        for (cur.children) |*child| {
+            const name_matches = std.mem.eql(u8, child.name, first);
+            const alias_matches = if (child.alias) |a| std.mem.eql(u8, a, first) else false;
+            if (name_matches or alias_matches) {
+                matched = child;
+                break;
+            }
+        }
+        if (matched) |child| {
+            try path.append(allocator, child.name);
+            cur = child;
+            rest = rest[1..];
+        } else {
+            break;
+        }
+    }
+
+    return .{
+        .command = cur,
+        .remaining = rest,
+        .path = try path.toOwnedSlice(allocator),
+    };
+}
+
+/// Walks `args[0]` against `root.children`'s names/aliases and invokes the
+/// matched node's `action`, or returns `Error.MissingSubcommand` if none.
+pub fn dispatch(root: Command, allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!void {
+    const res = resolve(&root, args);
+    if (res.command.action) |action| return action(allocator, res.remaining);
     return Error.MissingSubcommand;
+}
+
+/// Walks `args` against `root` and invokes `on_match(ctx, res.command, allocator, res.remaining)`.
+pub fn dispatchSliceWithCtx(
+    root: *const Command,
+    ctx: *anyopaque,
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    on_match: *const fn (ctx: *anyopaque, cmd: *const Command, allocator: std.mem.Allocator, remaining: []const []const u8) anyerror!void,
+) anyerror!void {
+    const res = resolveSlice(root, args);
+    return on_match(ctx, res.command, allocator, res.remaining);
 }
 
 /// Lists `node`'s immediate children (name [, alias] + help), one per

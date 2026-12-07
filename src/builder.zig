@@ -68,6 +68,8 @@ pub const Diagnostics = struct {
     raw: ?[]const u8 = null,
     /// The `Spec.name` at fault for a `.requires`/`.conflicts` violation.
     name: ?[]const u8 = null,
+    /// The companion `Spec.name` in a `.requires` (`needs`) or `.conflicts` (`b`) violation.
+    related: ?[]const u8 = null,
 };
 
 /// Parsing, cross-option validation, and allocation failures.
@@ -118,6 +120,7 @@ pub const Result = struct {
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     banner: []const u8 = "",
+    stop_at_first_positional: bool = false,
     specs: std.ArrayList(Spec) = .empty,
     requirements: std.ArrayList(Requirement) = .empty,
     conflicts_list: std.ArrayList(Conflict) = .empty,
@@ -137,6 +140,12 @@ pub const Parser = struct {
     /// Borrow `text` as the first line of generated usage output.
     pub fn setBanner(self: *Parser, text: []const u8) void {
         self.banner = text;
+    }
+
+    /// When enabled, the first positional argument stops option parsing so all
+    /// subsequent tokens (even `-`-prefixed ones) become positionals.
+    pub fn setStopAtPositional(self: *Parser, enabled: bool) void {
+        self.stop_at_first_positional = enabled;
     }
 
     /// Register `spec` as a flag, overriding its kind. May return OutOfMemory.
@@ -208,13 +217,23 @@ pub const Parser = struct {
     /// release its containers with `Result.deinit(allocator)`.
     /// Returns `Error` for invalid options, violated rules, or allocation failure.
     pub fn parse(self: *Parser, allocator: std.mem.Allocator, args: []const [:0]const u8, diagnostics: ?*Diagnostics) Error!Result {
+        return self.parseGeneric([:0]const u8, allocator, args, diagnostics);
+    }
+
+    /// Same as `parse`, but accepts plain `[]const []const u8` without requiring
+    /// sentinel-terminated slices (zero-copy for non-process callers).
+    pub fn parseSlice(self: *Parser, allocator: std.mem.Allocator, args: []const []const u8, diagnostics: ?*Diagnostics) Error!Result {
+        return self.parseGeneric([]const u8, allocator, args, diagnostics);
+    }
+
+    fn parseGeneric(self: *Parser, comptime ArgSlice: type, allocator: std.mem.Allocator, args: []const ArgSlice, diagnostics: ?*Diagnostics) Error!Result {
         var result: Result = .{};
         errdefer result.deinit(allocator);
 
         var positional_only = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            const tok = args[i];
+            const tok: []const u8 = args[i];
 
             if (!positional_only and std.mem.eql(u8, tok, "--")) {
                 positional_only = true;
@@ -223,15 +242,16 @@ pub const Parser = struct {
 
             if (positional_only or tok.len < 2 or tok[0] != '-') {
                 try result.positionals.append(allocator, tok);
+                if (self.stop_at_first_positional) positional_only = true;
                 continue;
             }
 
             if (tok[1] == '-') {
-                try self.applyLong(tok[2..], &i, args, &result, allocator, diagnostics);
+                try self.applyLong(ArgSlice, tok[2..], &i, args, &result, allocator, diagnostics);
                 continue;
             }
 
-            try self.applyShortBundle(tok, &i, args, &result, allocator, diagnostics);
+            try self.applyShortBundle(ArgSlice, tok, &i, args, &result, allocator, diagnostics);
         }
 
         try self.checkRules(&result, diagnostics);
@@ -240,7 +260,7 @@ pub const Parser = struct {
 
     /// Resolves a `--name` or `--name=value` token (`rest` is everything
     /// after the leading `--`).
-    fn applyLong(self: *Parser, rest: []const u8, i: *usize, args: []const [:0]const u8, result: *Result, allocator: std.mem.Allocator, diagnostics: ?*Diagnostics) Error!void {
+    fn applyLong(self: *Parser, comptime ArgSlice: type, rest: []const u8, i: *usize, args: []const ArgSlice, result: *Result, allocator: std.mem.Allocator, diagnostics: ?*Diagnostics) Error!void {
         var name = rest;
         var inline_value: ?[]const u8 = null;
         if (std.mem.indexOfScalar(u8, rest, '=')) |eq| {
@@ -262,7 +282,7 @@ pub const Parser = struct {
                 try result.flags.put(allocator, spec.name, {});
             },
             .value => {
-                const value = inline_value orelse blk: {
+                const value: []const u8 = inline_value orelse blk: {
                     if (i.* + 1 >= args.len) {
                         if (diagnostics) |d| d.* = .{ .short = spec.short, .long = spec.long };
                         return Error.MissingValue;
@@ -281,7 +301,7 @@ pub const Parser = struct {
     /// `validate_bundle`. Validation stops at the first value-taking
     /// option (its remaining chars, or the next argv token, become its
     /// value); anything past that point is never re-interpreted as flags.
-    fn applyShortBundle(self: *Parser, tok: []const u8, i: *usize, args: []const [:0]const u8, result: *Result, allocator: std.mem.Allocator, diagnostics: ?*Diagnostics) Error!void {
+    fn applyShortBundle(self: *Parser, comptime ArgSlice: type, tok: []const u8, i: *usize, args: []const ArgSlice, result: *Result, allocator: std.mem.Allocator, diagnostics: ?*Diagnostics) Error!void {
         const rest = tok[1..];
 
         var stop_index: ?usize = null;
@@ -307,7 +327,7 @@ pub const Parser = struct {
         if (stop_index) |si| {
             const spec = self.findShort(rest[si]).?;
             const attached = rest[si + 1 ..];
-            const value = if (attached.len > 0) attached else blk: {
+            const value: []const u8 = if (attached.len > 0) attached else blk: {
                 if (i.* + 1 >= args.len) {
                     if (diagnostics) |d| d.* = .{ .short = spec.short, .long = spec.long };
                     return Error.MissingValue;
@@ -322,13 +342,13 @@ pub const Parser = struct {
     fn checkRules(self: *Parser, result: *const Result, diagnostics: ?*Diagnostics) Error!void {
         for (self.requirements.items) |req| {
             if (result.given(req.dependent) and !result.given(req.needs)) {
-                if (diagnostics) |d| d.* = .{ .name = req.dependent };
+                if (diagnostics) |d| d.* = .{ .name = req.dependent, .related = req.needs };
                 return Error.MissingRequirement;
             }
         }
         for (self.conflicts_list.items) |c| {
             if (result.given(c.a) and result.given(c.b)) {
-                if (diagnostics) |d| d.* = .{ .name = c.a };
+                if (diagnostics) |d| d.* = .{ .name = c.a, .related = c.b };
                 return Error.ConflictingOptions;
             }
         }

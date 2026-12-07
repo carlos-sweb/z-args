@@ -3,19 +3,16 @@
 //! contract a Unix CLI is expected to honor (see Nim's `std/parseopt` for
 //! the reference "mature ecosystem" shape this tier targets).
 //!
-//! `Parser` makes zero allocations and does zero I/O: it only slices into
-//! the caller's `args`, matching this tier's "cheapest rung" cost model.
-//! `next()` is infallible and never stops the walk on a bad flag, mirroring
-//! real `getopt()`'s behavior of reporting one bad option per call and
-//! continuing -- ground-truthed against a real `getopt_long(3)` reference
-//! program (bundling, attached-vs-separate values, `=`-long-options,
-//! missing-value, unknown-option, `--`, bare `-`, and the surprising
-//! "next token is consumed as a value unconditionally" case all confirmed
-//! to match libc's behavior byte-for-byte before this was written).
+//! `Parser` / `SliceParser` make zero allocations and do zero I/O: they only
+//! slice into the caller's `args`, matching this tier's "cheapest rung" cost
+//! model. `next()` is infallible and never stops the walk on a bad flag,
+//! mirroring real `getopt()`'s behavior of reporting one bad option per call
+//! and continuing -- ground-truthed against a real `getopt_long(3)` reference
+//! program.
 //!
 //! Deliberately non-permuting (unlike GNU `getopt`'s default): positionals
 //! are returned interleaved in their original argv order, never reordered
-//! after the options. Permutation is a heavier, higher-tier nicety.
+//! after the options.
 const std = @import("std");
 
 /// Whether an option is a presence/absence flag, or consumes a value (the
@@ -63,146 +60,148 @@ pub const Token = union(enum) {
     end,
 };
 
-/// Stateful tokenizer borrowing `args` and `specs`; neither is copied.
-pub const Parser = struct {
-    /// The `argv` slice being walked -- `argv[0]` (the program name)
-    /// excluded, see `process.collect`.
-    args: []const [:0]const u8,
-    /// The options this parser recognizes; anything else short/long
-    /// becomes `.unknown_option`.
-    specs: []const OptionSpec,
-    arg_index: usize = 0,
-    /// >0 means mid short-option bundle, positioned at this byte offset
-    /// into `args[arg_index]`.
-    char_index: usize = 0,
-    /// Set once a bare `--` is seen; every remaining token becomes a
-    /// `.positional` from then on, even ones that look like flags.
-    positional_only: bool = false,
+/// Generic stateful tokenizer borrowing `args` (`[:0]const u8` or `[]const u8`)
+/// and `specs`; neither is copied.
+pub fn ParserOf(comptime ArgSlice: type) type {
+    return struct {
+        const Self = @This();
 
-    /// Start parsing `args` without argv[0], using the borrowed option specs.
-    pub fn init(args: []const [:0]const u8, specs: []const OptionSpec) Parser {
-        return .{ .args = args, .specs = specs };
-    }
+        /// The `argv` slice being walked -- `argv[0]` (the program name)
+        /// excluded, see `process.collect`.
+        args: []const ArgSlice,
+        /// The options this parser recognizes; anything else short/long
+        /// becomes `.unknown_option`.
+        specs: []const OptionSpec,
+        arg_index: usize = 0,
+        /// >0 means mid short-option bundle, positioned at this byte offset
+        /// into `args[arg_index]`.
+        char_index: usize = 0,
+        /// Set once a bare `--` is seen; every remaining token becomes a
+        /// `.positional` from then on, even ones that look like flags.
+        positional_only: bool = false,
 
-    /// Keeps returning `.end` forever once the args are exhausted.
-    pub fn next(self: *Parser) Token {
-        if (self.char_index > 0) return self.nextFromBundle();
-        if (self.arg_index >= self.args.len) return .end;
-
-        const tok: []const u8 = self.args[self.arg_index];
-
-        if (self.positional_only) {
-            self.arg_index += 1;
-            return .{ .positional = tok };
+        /// Start parsing `args` without argv[0], using the borrowed option specs.
+        pub fn init(args: []const ArgSlice, specs: []const OptionSpec) Self {
+            return .{ .args = args, .specs = specs };
         }
 
-        if (std.mem.eql(u8, tok, "--")) {
-            self.positional_only = true;
-            self.arg_index += 1;
-            return self.next();
+        /// Keeps returning `.end` forever once the args are exhausted.
+        pub fn next(self: *Self) Token {
+            if (self.char_index > 0) return self.nextFromBundle();
+            if (self.arg_index >= self.args.len) return .end;
+
+            const tok: []const u8 = self.args[self.arg_index];
+
+            if (self.positional_only) {
+                self.arg_index += 1;
+                return .{ .positional = tok };
+            }
+
+            if (std.mem.eql(u8, tok, "--")) {
+                self.positional_only = true;
+                self.arg_index += 1;
+                return self.next();
+            }
+
+            if (tok.len < 2 or tok[0] != '-') {
+                self.arg_index += 1;
+                return .{ .positional = tok };
+            }
+
+            if (tok[1] == '-') {
+                self.arg_index += 1;
+                return self.parseLong(tok[2..]);
+            }
+
+            self.char_index = 1;
+            return self.nextFromBundle();
         }
 
-        if (tok.len < 2 or tok[0] != '-') {
-            self.arg_index += 1;
-            return .{ .positional = tok };
-        }
+        fn nextFromBundle(self: *Self) Token {
+            const tok: []const u8 = self.args[self.arg_index];
+            const c = tok[self.char_index];
+            const spec = self.findShort(c);
 
-        if (tok[1] == '-') {
-            self.arg_index += 1;
-            return self.parseLong(tok[2..]);
-        }
-
-        self.char_index = 1;
-        return self.nextFromBundle();
-    }
-
-    /// Resolves one character of a short-option bundle (`-abc`) at
-    /// `args[arg_index][char_index]`. A `.flag` char just advances one
-    /// position; a `.value` char consumes either the rest of the current
-    /// token (`-ofile.txt`) or, if none remains, the whole next argv
-    /// token (`-o file.txt`) -- either way it ends the bundle.
-    fn nextFromBundle(self: *Parser) Token {
-        const tok: []const u8 = self.args[self.arg_index];
-        const c = tok[self.char_index];
-        const spec = self.findShort(c);
-
-        if (spec == null) {
-            self.advanceBundleChar(tok);
-            return .{ .unknown_option = .{ .short = c, .long = null } };
-        }
-
-        switch (spec.?.kind) {
-            .flag => {
+            if (spec == null) {
                 self.advanceBundleChar(tok);
-                return .{ .flag = .{ .short = c, .long = spec.?.long } };
-            },
-            .value => {
-                const rest = tok[self.char_index + 1 ..];
-                self.arg_index += 1;
-                self.char_index = 0;
-                if (rest.len > 0) {
-                    return .{ .option = .{ .short = c, .long = spec.?.long, .value = rest } };
-                }
-                if (self.arg_index >= self.args.len) {
-                    return .{ .missing_value = .{ .short = c, .long = spec.?.long } };
-                }
-                const value = self.args[self.arg_index];
-                self.arg_index += 1;
-                return .{ .option = .{ .short = c, .long = spec.?.long, .value = value } };
-            },
-        }
-    }
+                return .{ .unknown_option = .{ .short = c, .long = null } };
+            }
 
-    /// Moves past one flag/unknown char in the current bundle, rolling
-    /// over to the next argv token once the bundle is exhausted.
-    fn advanceBundleChar(self: *Parser, tok: []const u8) void {
-        self.char_index += 1;
-        if (self.char_index >= tok.len) {
-            self.char_index = 0;
-            self.arg_index += 1;
-        }
-    }
-
-    /// Resolves a `--name` or `--name=value` token (`rest` is everything
-    /// after the leading `--`).
-    fn parseLong(self: *Parser, rest: []const u8) Token {
-        var name = rest;
-        var value: ?[]const u8 = null;
-        if (std.mem.indexOfScalar(u8, rest, '=')) |eq| {
-            name = rest[0..eq];
-            value = rest[eq + 1 ..];
-        }
-
-        const spec = self.findLong(name) orelse return .{ .unknown_option = .{ .short = null, .long = name } };
-
-        switch (spec.kind) {
-            .flag => {
-                if (value) |v| return .{ .unexpected_value = .{ .short = spec.short, .long = name, .value = v } };
-                return .{ .flag = .{ .short = spec.short, .long = name } };
-            },
-            .value => {
-                if (value) |v| return .{ .option = .{ .short = spec.short, .long = name, .value = v } };
-                if (self.arg_index >= self.args.len) return .{ .missing_value = .{ .short = spec.short, .long = name } };
-                const v = self.args[self.arg_index];
-                self.arg_index += 1;
-                return .{ .option = .{ .short = spec.short, .long = name, .value = v } };
-            },
-        }
-    }
-
-    fn findShort(self: *Parser, c: u8) ?OptionSpec {
-        for (self.specs) |spec| {
-            if (spec.short == c) return spec;
-        }
-        return null;
-    }
-
-    fn findLong(self: *Parser, name: []const u8) ?OptionSpec {
-        for (self.specs) |spec| {
-            if (spec.long) |l| {
-                if (std.mem.eql(u8, l, name)) return spec;
+            switch (spec.?.kind) {
+                .flag => {
+                    self.advanceBundleChar(tok);
+                    return .{ .flag = .{ .short = c, .long = spec.?.long } };
+                },
+                .value => {
+                    const rest = tok[self.char_index + 1 ..];
+                    self.arg_index += 1;
+                    self.char_index = 0;
+                    if (rest.len > 0) {
+                        return .{ .option = .{ .short = c, .long = spec.?.long, .value = rest } };
+                    }
+                    if (self.arg_index >= self.args.len) {
+                        return .{ .missing_value = .{ .short = c, .long = spec.?.long } };
+                    }
+                    const value: []const u8 = self.args[self.arg_index];
+                    self.arg_index += 1;
+                    return .{ .option = .{ .short = c, .long = spec.?.long, .value = value } };
+                },
             }
         }
-        return null;
-    }
-};
+
+        fn advanceBundleChar(self: *Self, tok: []const u8) void {
+            self.char_index += 1;
+            if (self.char_index >= tok.len) {
+                self.char_index = 0;
+                self.arg_index += 1;
+            }
+        }
+
+        fn parseLong(self: *Self, rest: []const u8) Token {
+            var name = rest;
+            var value: ?[]const u8 = null;
+            if (std.mem.indexOfScalar(u8, rest, '=')) |eq| {
+                name = rest[0..eq];
+                value = rest[eq + 1 ..];
+            }
+
+            const spec = self.findLong(name) orelse return .{ .unknown_option = .{ .short = null, .long = name } };
+
+            switch (spec.kind) {
+                .flag => {
+                    if (value) |v| return .{ .unexpected_value = .{ .short = spec.short, .long = name, .value = v } };
+                    return .{ .flag = .{ .short = spec.short, .long = name } };
+                },
+                .value => {
+                    if (value) |v| return .{ .option = .{ .short = spec.short, .long = name, .value = v } };
+                    if (self.arg_index >= self.args.len) return .{ .missing_value = .{ .short = spec.short, .long = name } };
+                    const v: []const u8 = self.args[self.arg_index];
+                    self.arg_index += 1;
+                    return .{ .option = .{ .short = spec.short, .long = name, .value = v } };
+                },
+            }
+        }
+
+        fn findShort(self: *Self, c: u8) ?OptionSpec {
+            for (self.specs) |spec| {
+                if (spec.short == c) return spec;
+            }
+            return null;
+        }
+
+        fn findLong(self: *Self, name: []const u8) ?OptionSpec {
+            for (self.specs) |spec| {
+                if (spec.long) |l| {
+                    if (std.mem.eql(u8, l, name)) return spec;
+                }
+            }
+            return null;
+        }
+    };
+}
+
+/// Stateful tokenizer over sentinel-terminated process args (`[]const [:0]const u8`).
+pub const Parser = ParserOf([:0]const u8);
+
+/// Allocation-free tokenizer over plain byte slices (`[]const []const u8`).
+pub const SliceParser = ParserOf([]const u8);

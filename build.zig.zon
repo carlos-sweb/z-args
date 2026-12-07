@@ -1,9 +1,9 @@
 .{
     .name = .zargs,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x421ffecd387bf43e,
-    .description = "Command-line argument parsing for Zig as a ladder of complexity -- Simple (POSIX/GNU tokenizer), Builder, Declarative, and Commands tiers, each importable on its own",
+    .description = "Command-line argument parsing for Zig as a ladder of complexity -- Simple, Builder, Declarative, Runtime Schema, and Commands tiers",
     .paths = .{
         "build.zig",
         "build.zig.zon",
