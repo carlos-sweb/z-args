@@ -1,8 +1,8 @@
 //! The one piece of the `Simple` tier that touches an allocator: glue from
 //! a real process's `std.process.Args.Iterator` to the `[]const [:0]const
-//! u8` slice `simple.Parser` operates on. Closes the exact gap `z-run`'s
-//! `src/main.zig` hand-rolls today (`args_it.skip()` for argv[0], then a
-//! manual loop) -- everything else in this tier stays allocator-free.
+//! u8` slice `simple.Parser` operates on (`args_it.skip()` for argv[0], then
+//! collecting the remaining arguments) -- everything else in this tier stays
+//! allocator-free.
 const std = @import("std");
 
 /// Materializes the remaining args (skipping argv[0]) into an owned slice.

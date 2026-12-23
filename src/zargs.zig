@@ -10,6 +10,9 @@
 //! Parsers consume arguments without the executable name. Strings borrow
 //! their input storage; keep it alive while using parsed results.
 
+/// Library version string (kept in sync with `build.zig.zon`).
+pub const version = "0.4.0";
+
 /// Allocation-free POSIX/GNU option tokenizer (`Parser` and `SliceParser`).
 pub const Simple = @import("simple.zig");
 /// Runtime option registration, usage text, and dependency/conflict checks.
